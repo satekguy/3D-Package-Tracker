@@ -3,7 +3,7 @@ import json
 import os
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 from fastapi import FastAPI, HTTPException
@@ -28,6 +28,8 @@ DEFAULT_DB: Dict[str, Any] = {
     "last_poll_ts": 0,
     "last_poll_error": None,
 }
+
+GENERIC_LOCATIONS = {"south africa", "portugal", "china", "united states", "uk", "unknown"}
 
 
 def load_options() -> Dict[str, Any]:
@@ -78,6 +80,56 @@ def mask_address(addr: str, mask_street: bool) -> str:
     return addr
 
 
+def _clean_location(loc: Optional[str]) -> str:
+    val = (loc or "").strip()
+    if not val:
+        return ""
+    if " - " in val and "postnet" in val.lower():
+        val = val.split(" - ", 1)[1].strip()
+    return val
+
+
+def _extract_route_from_track_info(track_info: Dict[str, Any]) -> Tuple[str, str, str, List[str]]:
+    """Return (origin, current_location, destination, ordered_locations) from 17TRACK v2.2."""
+    providers = ((track_info.get("tracking") or {}).get("providers")) or []
+    events: List[Dict[str, Any]] = []
+    for prov in providers:
+        if isinstance(prov, dict) and isinstance(prov.get("events"), list):
+            events.extend([e for e in prov["events"] if isinstance(e, dict)])
+
+    def event_sort_key(ev: Dict[str, Any]) -> str:
+        return str(ev.get("time_iso") or ev.get("time_utc") or ev.get("time") or "")
+
+    events.sort(key=event_sort_key)
+
+    ordered_locs: List[str] = []
+    for ev in events:
+        loc = _clean_location(ev.get("location"))
+        if loc and (not ordered_locs or ordered_locs[-1].lower() != loc.lower()):
+            ordered_locs.append(loc)
+
+    latest_event = track_info.get("latest_event") or {}
+    latest_status = str((track_info.get("latest_status") or {}).get("status") or "").lower()
+    current_loc = _clean_location(latest_event.get("location")) or (ordered_locs[-1] if ordered_locs else "")
+
+    specific_locs = [l for l in ordered_locs if l.lower() not in GENERIC_LOCATIONS]
+    origin = specific_locs[0] if specific_locs else (ordered_locs[0] if ordered_locs else "")
+
+    shipping_info = track_info.get("shipping_info") or {}
+    recipient = ((shipping_info.get("recipient_address") or {}).get("address") or "").strip()
+    shipper = ((shipping_info.get("shipper_address") or {}).get("address") or "").strip()
+    if shipper and not origin:
+        origin = shipper
+
+    destination = recipient
+    if not destination and ("delivered" in latest_status or "collection" in latest_status or "pickup" in latest_status):
+        destination = current_loc
+    if not destination and len(specific_locs) >= 2:
+        destination = specific_locs[-1]
+
+    return origin, current_loc, destination, ordered_locs
+
+
 async def geocode_query(query: str, db: Dict[str, Any]) -> Optional[Dict[str, float]]:
     q = (query or "").strip()
     if not q:
@@ -112,6 +164,7 @@ class PackageCreate(BaseModel):
     label: Optional[str] = ""
     carrier: Optional[str] = ""
     origin: Optional[str] = ""
+    destination: Optional[str] = ""
     current_location: Optional[str] = ""
     status: Optional[str] = "Pending"
 
@@ -120,18 +173,42 @@ class PackageUpdate(BaseModel):
     label: Optional[str] = None
     carrier: Optional[str] = None
     origin: Optional[str] = None
+    destination: Optional[str] = None
     current_location: Optional[str] = None
     status: Optional[str] = None
+
+
+async def _populate_pkg_coords(pkg: Dict[str, Any], db: Dict[str, Any], fallback_dest: str) -> None:
+    if pkg.get("origin"):
+        coords = await geocode_query(pkg["origin"], db)
+        if coords:
+            pkg["origin_coords"] = coords
+    if pkg.get("current_location"):
+        coords = await geocode_query(pkg["current_location"], db)
+        if coords:
+            pkg["current_coords"] = coords
+
+    effective_dest = (pkg.get("destination") or fallback_dest or "").strip()
+    if effective_dest:
+        coords = await geocode_query(effective_dest, db)
+        if coords:
+            pkg["dest_coords"] = coords
+
+    waypoints = pkg.get("waypoints") or []
+    coords_list = []
+    for wp in waypoints:
+        c = await geocode_query(wp, db)
+        if c:
+            coords_list.append(c)
+    pkg["waypoint_coords"] = coords_list
 
 
 async def poll_17track_once() -> None:
     opts = load_options()
     token = (opts.get("track17_token") or "").strip()
+    fallback_dest = (opts.get("destination_address") or "").strip()
     db = load_db()
     packages: List[Dict[str, Any]] = db.get("packages", [])
-
-    dest_addr = (opts.get("destination_address") or "").strip()
-    dest_coords = await geocode_query(dest_addr, db) if dest_addr else None
 
     if not packages:
         db["last_poll_ts"] = int(time.time())
@@ -141,12 +218,7 @@ async def poll_17track_once() -> None:
 
     if not token:
         for pkg in packages:
-            if pkg.get("origin") and not pkg.get("origin_coords"):
-                pkg["origin_coords"] = await geocode_query(pkg["origin"], db)
-            if pkg.get("current_location") and not pkg.get("current_coords"):
-                pkg["current_coords"] = await geocode_query(pkg["current_location"], db)
-            if dest_coords:
-                pkg["dest_coords"] = dest_coords
+            await _populate_pkg_coords(pkg, db, fallback_dest)
         db["last_poll_ts"] = int(time.time())
         db["last_poll_error"] = "No 17TRACK API token configured (using manual/cached locations)."
         save_db(db)
@@ -176,25 +248,23 @@ async def poll_17track_once() -> None:
                 track_info = info.get("track_info") or {}
                 latest_status = (track_info.get("latest_status") or {}).get("status")
                 latest_event = track_info.get("latest_event") or {}
-                loc = latest_event.get("location") or pkg.get("current_location") or ""
+                origin, current_loc, dest, ordered_locs = _extract_route_from_track_info(track_info)
+
                 if latest_status:
                     pkg["status"] = str(latest_status)
-                if loc:
-                    pkg["current_location"] = str(loc)
+                if origin:
+                    pkg["origin"] = origin
+                if current_loc:
+                    pkg["current_location"] = current_loc
+                if dest:
+                    pkg["destination"] = dest
+                if ordered_locs:
+                    pkg["waypoints"] = ordered_locs
                 if latest_event.get("description"):
                     pkg["last_event"] = str(latest_event["description"])
                 pkg["last_synced_ts"] = int(time.time())
 
-            if pkg.get("origin"):
-                coords = await geocode_query(pkg["origin"], db)
-                if coords:
-                    pkg["origin_coords"] = coords
-            if pkg.get("current_location"):
-                coords = await geocode_query(pkg["current_location"], db)
-                if coords:
-                    pkg["current_coords"] = coords
-            if dest_coords:
-                pkg["dest_coords"] = dest_coords
+            await _populate_pkg_coords(pkg, db, fallback_dest)
     except Exception as exc:
         poll_error = f"17TRACK poll failed: {exc}"
 
@@ -218,124 +288,4 @@ async def background_poller() -> None:
 
 @app.on_event("startup")
 async def on_startup() -> None:
-    asyncio.create_task(background_poller())
-
-
-@app.get("/")
-async def index() -> FileResponse:
-    return FileResponse(str(STATIC_DIR / "index.html"))
-
-
-@app.get("/api/state")
-async def get_state() -> JSONResponse:
-    opts = load_options()
-    db = load_db()
-    mask_street = bool(opts.get("mask_street_on_ui", True))
-    dest_raw = (opts.get("destination_address") or "").strip()
-    dest_coords = await geocode_query(dest_raw, db) if dest_raw else None
-    save_db(db)
-
-    return JSONResponse(
-        {
-            "packages": db.get("packages", []),
-            "destination": {
-                "label": mask_address(dest_raw, mask_street),
-                "coords": dest_coords,
-            },
-            "last_poll_ts": db.get("last_poll_ts", 0),
-            "last_poll_error": db.get("last_poll_error"),
-            "poll_interval_minutes": int(opts.get("poll_interval_minutes") or 60),
-            "has_token": bool((opts.get("track17_token") or "").strip()),
-        }
-    )
-
-
-@app.post("/api/packages")
-async def add_package(item: PackageCreate) -> JSONResponse:
-    num = item.tracking_number.strip()
-    if not num:
-        raise HTTPException(status_code=400, detail="Tracking number is required")
-
-    db = load_db()
-    opts = load_options()
-    dest_raw = (opts.get("destination_address") or "").strip()
-    dest_coords = await geocode_query(dest_raw, db) if dest_raw else None
-
-    origin_coords = await geocode_query(item.origin or "", db) if item.origin else None
-    current_coords = (
-        await geocode_query(item.current_location or "", db)
-        if item.current_location
-        else None
-    )
-
-    pkg = {
-        "tracking_number": num,
-        "label": (item.label or "").strip() or num,
-        "carrier": (item.carrier or "").strip(),
-        "origin": (item.origin or "").strip(),
-        "current_location": (item.current_location or "").strip(),
-        "status": (item.status or "Pending").strip(),
-        "last_event": "",
-        "origin_coords": origin_coords,
-        "current_coords": current_coords,
-        "dest_coords": dest_coords,
-        "created_ts": int(time.time()),
-        "last_synced_ts": 0,
-    }
-
-    existing_idx = next(
-        (i for i, p in enumerate(db["packages"]) if p["tracking_number"] == num),
-        None,
-    )
-    if existing_idx is not None:
-        db["packages"][existing_idx].update({k: v for k, v in pkg.items() if v})
-    else:
-        db["packages"].append(pkg)
-
-    save_db(db)
-    return JSONResponse({"ok": True, "package": pkg})
-
-
-@app.patch("/api/packages/{tracking_number}")
-async def update_package(tracking_number: str, patch: PackageUpdate) -> JSONResponse:
-    db = load_db()
-    pkg = next((p for p in db["packages"] if p["tracking_number"] == tracking_number), None)
-    if not pkg:
-        raise HTTPException(status_code=404, detail="Package not found")
-
-    for field in ("label", "carrier", "origin", "current_location", "status"):
-        val = getattr(patch, field)
-        if val is not None:
-            pkg[field] = val.strip()
-
-    if pkg.get("origin"):
-        pkg["origin_coords"] = await geocode_query(pkg["origin"], db)
-    if pkg.get("current_location"):
-        pkg["current_coords"] = await geocode_query(pkg["current_location"], db)
-
-    save_db(db)
-    return JSONResponse({"ok": True, "package": pkg})
-
-
-@app.delete("/api/packages/{tracking_number}")
-async def delete_package(tracking_number: str) -> JSONResponse:
-    db = load_db()
-    before = len(db["packages"])
-    db["packages"] = [p for p in db["packages"] if p["tracking_number"] != tracking_number]
-    if len(db["packages"]) == before:
-        raise HTTPException(status_code=404, detail="Package not found")
-    save_db(db)
-    return JSONResponse({"ok": True})
-
-
-@app.post("/api/poll")
-async def force_poll() -> JSONResponse:
-    await poll_17track_once()
-    db = load_db()
-    return JSONResponse(
-        {
-            "ok": True,
-            "last_poll_ts": db.get("last_poll_ts", 0),
-            "last_poll_error": db.get("last_poll_error"),
-        }
-    )
+    asyncio.create_task(background
