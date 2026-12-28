@@ -122,7 +122,11 @@ def _extract_route_from_track_info(track_info: Dict[str, Any]) -> Tuple[str, str
         origin = shipper
 
     destination = recipient
-    if not destination and ("delivered" in latest_status or "collection" in latest_status or "pickup" in latest_status):
+    if not destination and (
+        "delivered" in latest_status
+        or "collection" in latest_status
+        or "pickup" in latest_status
+    ):
         destination = current_loc
     if not destination and len(specific_locs) >= 2:
         destination = specific_locs[-1]
@@ -150,142 +154,4 @@ async def geocode_query(query: str, db: Dict[str, Any]) -> Optional[Dict[str, fl
             resp.raise_for_status()
             rows = resp.json()
             if rows:
-                lat = float(rows[0]["lat"])
-                lon = float(rows[0]["lon"])
-                cache[key] = {"lat": lat, "lon": lon, "ts": int(time.time())}
-                return {"lat": lat, "lon": lon}
-    except Exception:
-        return None
-    return None
-
-
-class PackageCreate(BaseModel):
-    tracking_number: str
-    label: Optional[str] = ""
-    carrier: Optional[str] = ""
-    origin: Optional[str] = ""
-    destination: Optional[str] = ""
-    current_location: Optional[str] = ""
-    status: Optional[str] = "Pending"
-
-
-class PackageUpdate(BaseModel):
-    label: Optional[str] = None
-    carrier: Optional[str] = None
-    origin: Optional[str] = None
-    destination: Optional[str] = None
-    current_location: Optional[str] = None
-    status: Optional[str] = None
-
-
-async def _populate_pkg_coords(pkg: Dict[str, Any], db: Dict[str, Any], fallback_dest: str) -> None:
-    if pkg.get("origin"):
-        coords = await geocode_query(pkg["origin"], db)
-        if coords:
-            pkg["origin_coords"] = coords
-    if pkg.get("current_location"):
-        coords = await geocode_query(pkg["current_location"], db)
-        if coords:
-            pkg["current_coords"] = coords
-
-    effective_dest = (pkg.get("destination") or fallback_dest or "").strip()
-    if effective_dest:
-        coords = await geocode_query(effective_dest, db)
-        if coords:
-            pkg["dest_coords"] = coords
-
-    waypoints = pkg.get("waypoints") or []
-    coords_list = []
-    for wp in waypoints:
-        c = await geocode_query(wp, db)
-        if c:
-            coords_list.append(c)
-    pkg["waypoint_coords"] = coords_list
-
-
-async def poll_17track_once() -> None:
-    opts = load_options()
-    token = (opts.get("track17_token") or "").strip()
-    fallback_dest = (opts.get("destination_address") or "").strip()
-    db = load_db()
-    packages: List[Dict[str, Any]] = db.get("packages", [])
-
-    if not packages:
-        db["last_poll_ts"] = int(time.time())
-        db["last_poll_error"] = None
-        save_db(db)
-        return
-
-    if not token:
-        for pkg in packages:
-            await _populate_pkg_coords(pkg, db, fallback_dest)
-        db["last_poll_ts"] = int(time.time())
-        db["last_poll_error"] = "No 17TRACK API token configured (using manual/cached locations)."
-        save_db(db)
-        return
-
-    payload = [{"number": p["tracking_number"]} for p in packages if p.get("tracking_number")]
-    headers = {"17token": token, "Content-Type": "application/json"}
-    poll_error = None
-
-    try:
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            resp = await client.post(
-                "https://api.17track.net/track/v2.2/gettrackinfo",
-                headers=headers,
-                json=payload,
-            )
-            resp.raise_for_status()
-            body = resp.json()
-
-        accepted = (((body or {}).get("data") or {}).get("accepted")) or []
-        by_num = {item.get("number"): item for item in accepted if item.get("number")}
-
-        for pkg in packages:
-            num = pkg.get("tracking_number")
-            info = by_num.get(num)
-            if info:
-                track_info = info.get("track_info") or {}
-                latest_status = (track_info.get("latest_status") or {}).get("status")
-                latest_event = track_info.get("latest_event") or {}
-                origin, current_loc, dest, ordered_locs = _extract_route_from_track_info(track_info)
-
-                if latest_status:
-                    pkg["status"] = str(latest_status)
-                if origin:
-                    pkg["origin"] = origin
-                if current_loc:
-                    pkg["current_location"] = current_loc
-                if dest:
-                    pkg["destination"] = dest
-                if ordered_locs:
-                    pkg["waypoints"] = ordered_locs
-                if latest_event.get("description"):
-                    pkg["last_event"] = str(latest_event["description"])
-                pkg["last_synced_ts"] = int(time.time())
-
-            await _populate_pkg_coords(pkg, db, fallback_dest)
-    except Exception as exc:
-        poll_error = f"17TRACK poll failed: {exc}"
-
-    db["last_poll_ts"] = int(time.time())
-    db["last_poll_error"] = poll_error
-    save_db(db)
-
-
-async def background_poller() -> None:
-    await asyncio.sleep(5)
-    while True:
-        opts = load_options()
-        interval_min = int(opts.get("poll_interval_minutes") or 60)
-        interval_sec = max(15 * 60, min(1440 * 60, interval_min * 60))
-        try:
-            await poll_17track_once()
-        except Exception:
-            pass
-        await asyncio.sleep(interval_sec)
-
-
-@app.on_event("startup")
-async def on_startup() -> None:
-    asyncio.create_task(background
+                lat = float(rows
